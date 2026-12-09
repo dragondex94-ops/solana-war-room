@@ -127,10 +127,9 @@ Return STRICT JSON matching this schema:
 }`;
 
   const primaryModels = [
-    'gemini-2.5-flash-lite',
     'gemini-3.5-flash-lite',
     'gemini-3.8-flash',
-    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
   ];
   let modelsToTry = [...primaryModels];
   let lastError = 'Unknown Gemini error';
@@ -152,6 +151,7 @@ Return STRICT JSON matching this schema:
             },
           }),
           cache: 'no-store',
+          signal: AbortSignal.timeout(6500),
         },
       );
 
