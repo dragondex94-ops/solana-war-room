@@ -2,6 +2,8 @@ import type { TokenIntel } from './coingecko';
 
 export interface WarRoomDebate {
   usedGemini: boolean;
+  geminiModel?: string;
+  geminiError?: string;
   bullScore: number;
   riskScore: number;
   convictionScore: number;
@@ -19,7 +21,11 @@ function fmtUsd(n: number): string {
   return `$${n.toFixed(0)}`;
 }
 
-function buildDeterministicDebate(intel: TokenIntel, userGoal: string): WarRoomDebate {
+function buildDeterministicDebate(
+  intel: TokenIntel,
+  userGoal: string,
+  geminiError?: string,
+): WarRoomDebate {
   const bullPts =
     (intel.buySellRatio1h >= 1.15 ? 25 : 10) +
     (intel.momentumSignal === 'BULLISH MOMENTUM' ? 25 : intel.momentumSignal === 'MEAN REVERSION' ? 15 : 5) +
@@ -42,6 +48,7 @@ function buildDeterministicDebate(intel: TokenIntel, userGoal: string): WarRoomD
 
   return {
     usedGemini: false,
+    geminiError,
     bullScore,
     riskScore,
     convictionScore,
@@ -63,12 +70,12 @@ export async function runWarRoomDebate(
   intel: TokenIntel,
   userGoal: string,
 ): Promise<WarRoomDebate> {
-  const fallback = buildDeterministicDebate(intel, userGoal);
-  const geminiKey = process.env.GEMINI_API_KEY || '';
-  if (!geminiKey) return fallback;
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!geminiKey) {
+    return buildDeterministicDebate(intel, userGoal, 'GEMINI_API_KEY missing on server');
+  }
 
-  try {
-    const prompt = `You are orchestrating a 3-agent Solana trading debate ("Alpha Bull", "Risk Skeptic", "Chief Judge") grounded ONLY in these live CoinGecko Onchain metrics:
+  const prompt = `You are orchestrating a 3-agent Solana trading debate ("Alpha Bull", "Risk Skeptic", "Chief Judge") grounded ONLY in these live CoinGecko Onchain metrics:
 Token: ${intel.symbol} (${intel.name}, mint ${intel.mint})
 User Goal: ${userGoal || `Evaluate ${intel.symbol} for a Solana DEX trade`}
 Price USD: $${intel.priceUsd}
@@ -91,52 +98,74 @@ Return STRICT JSON matching this schema:
   "judgeSummary": "2 concise sentences weighing both agents and explaining the final verdict & SOL sizing"
 }`;
 
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.35,
-            responseMimeType: 'application/json',
-          },
-        }),
-        cache: 'no-store',
-      },
-    );
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  let lastError = 'Unknown Gemini error';
 
-    if (!res.ok) return fallback;
-    const json = await res.json();
-    const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    if (!rawText) return fallback;
-
-    const parsed = JSON.parse(rawText);
-    const verdict: WarRoomDebate['verdict'] =
-      parsed.verdict === 'BUY' || parsed.verdict === 'WAIT' || parsed.verdict === 'AVOID'
-        ? parsed.verdict
-        : fallback.verdict;
-
-    return {
-      usedGemini: true,
-      bullScore: Number(parsed.bullScore) || fallback.bullScore,
-      riskScore: Number(parsed.riskScore) || fallback.riskScore,
-      convictionScore: Number(parsed.convictionScore) || fallback.convictionScore,
-      verdict,
-      recommendedSol: Math.min(0.25, Math.max(0.01, Number(parsed.recommendedSol) || fallback.recommendedSol)),
-      bullArgument: String(parsed.bullArgument || fallback.bullArgument),
-      bearArgument: String(parsed.bearArgument || fallback.bearArgument),
-      judgeSummary: String(parsed.judgeSummary || fallback.judgeSummary),
-      toolTrace: [
-        ...fallback.toolTrace.slice(0, 3),
+  for (const model of models) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
         {
-          step: `gemini_2_5_debate(${intel.symbol})`,
-          result: `${verdict} ${Number(parsed.recommendedSol) || fallback.recommendedSol} SOL (${Number(parsed.convictionScore) || fallback.convictionScore}/100)`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.35,
+              responseMimeType: 'application/json',
+            },
+          }),
+          cache: 'no-store',
         },
-      ],
-    };
-  } catch {
-    return fallback;
+      );
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        lastError = `${model} HTTP ${res.status}: ${errBody.slice(0, 120)}`;
+        continue;
+      }
+
+      const json = await res.json();
+      let rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      if (!rawText) {
+        lastError = `${model} empty response`;
+        continue;
+      }
+
+      rawText = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      const parsed = JSON.parse(rawText);
+      const fallback = buildDeterministicDebate(intel, userGoal);
+      const verdict: WarRoomDebate['verdict'] =
+        parsed.verdict === 'BUY' || parsed.verdict === 'WAIT' || parsed.verdict === 'AVOID'
+          ? parsed.verdict
+          : fallback.verdict;
+
+      const recSol = Math.min(0.25, Math.max(0.01, Number(parsed.recommendedSol) || fallback.recommendedSol));
+      const conv = Number(parsed.convictionScore) || fallback.convictionScore;
+
+      return {
+        usedGemini: true,
+        geminiModel: model,
+        bullScore: Number(parsed.bullScore) || fallback.bullScore,
+        riskScore: Number(parsed.riskScore) || fallback.riskScore,
+        convictionScore: conv,
+        verdict,
+        recommendedSol: recSol,
+        bullArgument: String(parsed.bullArgument || fallback.bullArgument),
+        bearArgument: String(parsed.bearArgument || fallback.bearArgument),
+        judgeSummary: String(parsed.judgeSummary || fallback.judgeSummary),
+        toolTrace: [
+          ...fallback.toolTrace.slice(0, 3),
+          {
+            step: `${model.replace(/-/g, '_')}(${intel.symbol})`,
+            result: `${verdict} ${recSol} SOL (${conv}/100)`,
+          },
+        ],
+      };
+    } catch (e) {
+      lastError = `${model}: ${(e as Error).message}`;
+    }
   }
+
+  return buildDeterministicDebate(intel, userGoal, lastError);
 }
