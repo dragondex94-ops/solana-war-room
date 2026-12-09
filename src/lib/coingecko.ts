@@ -50,6 +50,7 @@ export async function cgFetch(path: string, revalidate = 25) {
   const res = await fetch(`${baseUrl}${path}`, {
     headers,
     next: { revalidate },
+    signal: AbortSignal.timeout(4500),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');

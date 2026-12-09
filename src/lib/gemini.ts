@@ -66,77 +66,45 @@ function buildDeterministicDebate(
   };
 }
 
-async function discoverActiveModels(geminiKey: string): Promise<string[]> {
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`,
-      { cache: 'no-store' },
-    );
-    if (!res.ok) return [];
-    const json = await res.json();
-    const list: Array<{ name?: string; supportedGenerationMethods?: string[] }> =
-      Array.isArray(json?.models) ? json.models : [];
-    return list
-      .filter(
-        (m) =>
-          m.name &&
-          Array.isArray(m.supportedGenerationMethods) &&
-          m.supportedGenerationMethods.includes('generateContent') &&
-          !m.name.includes('embedding') &&
-          !m.name.includes('image') &&
-          !m.name.includes('tts'),
-      )
-      .map((m) => String(m.name).replace(/^models\//, ''))
-      .filter((n) => /flash|hydrogen|carbon|neon|gemini/i.test(n))
-      .slice(0, 6);
-  } catch {
-    return [];
-  }
-}
+const DEBATE_CACHE = new Map<string, { data: WarRoomDebate; ts: number }>();
 
 export async function runWarRoomDebate(
   intel: TokenIntel,
   userGoal: string,
 ): Promise<WarRoomDebate> {
+  const cacheKey = `${intel.mint}:${userGoal.trim().toLowerCase()}`;
+  const cached = DEBATE_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 120_000) {
+    return cached.data;
+  }
+
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!geminiKey) {
     return buildDeterministicDebate(intel, userGoal, 'GEMINI_API_KEY missing on server');
   }
 
-  const prompt = `You are orchestrating a 3-agent Solana trading debate ("Alpha Bull", "Risk Skeptic", "Chief Judge") grounded ONLY in these live CoinGecko Onchain metrics:
-Token: ${intel.symbol} (${intel.name}, mint ${intel.mint})
-User Goal: ${userGoal || `Evaluate ${intel.symbol} for a Solana DEX trade`}
-Price USD: $${intel.priceUsd}
-24h Change: ${intel.change24hPct.toFixed(2)}%
-24h DEX Volume: ${fmtUsd(intel.volume24hUsd)}
-Total Pool Liquidity: ${fmtUsd(intel.liquidityUsd)}
-1H Buys / Sells: ${intel.buys1h} / ${intel.sells1h} (ratio ${intel.buySellRatio1h}x)
-Cross-DEX Spread: ${intel.spreadBps} bps (Best venue: ${intel.bestVenue})
-1H OHLCV Momentum: ${intel.momentumSignal} (Range Volatility: ${intel.rangeVolatilityPct}%)
+  const prompt = `Orchestrate a concise 3-agent Solana trading debate ("Alpha Bull", "Risk Skeptic", "Chief Judge") grounded ONLY in these CoinGecko metrics:
+Token: ${intel.symbol} (${intel.name})
+Price: $${intel.priceUsd} | 24h: ${intel.change24hPct.toFixed(2)}% | 24h Vol: ${fmtUsd(intel.volume24hUsd)} | Liq: ${fmtUsd(intel.liquidityUsd)}
+1H Buys/Sells: ${intel.buys1h}/${intel.sells1h} (${intel.buySellRatio1h}x) | Spread: ${intel.spreadBps} bps (${intel.bestVenue})
+1H Momentum: ${intel.momentumSignal} (${intel.rangeVolatilityPct}% range vol)
 
-Return STRICT JSON matching this schema:
+Return STRICT JSON:
 {
-  "bullScore": integer 40-98,
-  "riskScore": integer 15-95,
-  "convictionScore": integer 20-96,
+  "bullScore": 40-98,
+  "riskScore": 15-95,
+  "convictionScore": 20-96,
   "verdict": "BUY" | "WAIT" | "AVOID",
-  "recommendedSol": number (0.01 to 0.1),
-  "bullArgument": "2 concise sentences citing the exact bullish CoinGecko numbers above",
-  "bearArgument": "2 concise sentences citing the exact risk/spread/volatility CoinGecko numbers above",
-  "judgeSummary": "2 concise sentences weighing both agents and explaining the final verdict & SOL sizing"
+  "recommendedSol": 0.01-0.1,
+  "bullArgument": "2 short sentences citing exact numbers",
+  "bearArgument": "2 short sentences citing exact risk/spread numbers",
+  "judgeSummary": "2 short sentences weighing both and justifying SOL size"
 }`;
 
-  const primaryModels = [
-    'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',
-    'gemini-2.5-flash-lite',
-  ];
-  let modelsToTry = [...primaryModels];
+  const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
   let lastError = 'Unknown Gemini error';
-  let discoveredOnce = false;
 
-  for (let idx = 0; idx < modelsToTry.length; idx += 1) {
-    const model = modelsToTry[idx];
+  for (const model of models) {
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
@@ -146,25 +114,18 @@ Return STRICT JSON matching this schema:
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
-              temperature: 0.35,
+              temperature: 0.3,
               responseMimeType: 'application/json',
             },
           }),
           cache: 'no-store',
-          signal: AbortSignal.timeout(6500),
+          signal: AbortSignal.timeout(5000),
         },
       );
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
-        lastError = `${model} HTTP ${res.status}: ${errBody.slice(0, 140)}`;
-        if (idx === primaryModels.length - 1 && !discoveredOnce) {
-          discoveredOnce = true;
-          const discovered = await discoverActiveModels(geminiKey);
-          for (const d of discovered) {
-            if (!modelsToTry.includes(d)) modelsToTry.push(d);
-          }
-        }
+        lastError = `${model} HTTP ${res.status}: ${errBody.slice(0, 120)}`;
         continue;
       }
 
@@ -186,7 +147,7 @@ Return STRICT JSON matching this schema:
       const recSol = Math.min(0.25, Math.max(0.01, Number(parsed.recommendedSol) || fallback.recommendedSol));
       const conv = Number(parsed.convictionScore) || fallback.convictionScore;
 
-      return {
+      const result: WarRoomDebate = {
         usedGemini: true,
         geminiModel: model,
         bullScore: Number(parsed.bullScore) || fallback.bullScore,
@@ -205,6 +166,8 @@ Return STRICT JSON matching this schema:
           },
         ],
       };
+      DEBATE_CACHE.set(cacheKey, { data: result, ts: Date.now() });
+      return result;
     } catch (e) {
       lastError = `${model}: ${(e as Error).message}`;
     }
