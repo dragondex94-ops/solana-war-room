@@ -66,6 +66,34 @@ function buildDeterministicDebate(
   };
 }
 
+async function discoverActiveModels(geminiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`,
+      { cache: 'no-store' },
+    );
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list: Array<{ name?: string; supportedGenerationMethods?: string[] }> =
+      Array.isArray(json?.models) ? json.models : [];
+    return list
+      .filter(
+        (m) =>
+          m.name &&
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          !m.name.includes('embedding') &&
+          !m.name.includes('image') &&
+          !m.name.includes('tts'),
+      )
+      .map((m) => String(m.name).replace(/^models\//, ''))
+      .filter((n) => /flash|hydrogen|carbon|neon|gemini/i.test(n))
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
 export async function runWarRoomDebate(
   intel: TokenIntel,
   userGoal: string,
@@ -98,10 +126,18 @@ Return STRICT JSON matching this schema:
   "judgeSummary": "2 concise sentences weighing both agents and explaining the final verdict & SOL sizing"
 }`;
 
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const primaryModels = [
+    'gemini-2.5-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-2.5-flash',
+  ];
+  let modelsToTry = [...primaryModels];
   let lastError = 'Unknown Gemini error';
+  let discoveredOnce = false;
 
-  for (const model of models) {
+  for (let idx = 0; idx < modelsToTry.length; idx += 1) {
+    const model = modelsToTry[idx];
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
@@ -121,7 +157,14 @@ Return STRICT JSON matching this schema:
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
-        lastError = `${model} HTTP ${res.status}: ${errBody.slice(0, 120)}`;
+        lastError = `${model} HTTP ${res.status}: ${errBody.slice(0, 140)}`;
+        if (idx === primaryModels.length - 1 && !discoveredOnce) {
+          discoveredOnce = true;
+          const discovered = await discoverActiveModels(geminiKey);
+          for (const d of discovered) {
+            if (!modelsToTry.includes(d)) modelsToTry.push(d);
+          }
+        }
         continue;
       }
 
@@ -157,7 +200,7 @@ Return STRICT JSON matching this schema:
         toolTrace: [
           ...fallback.toolTrace.slice(0, 3),
           {
-            step: `${model.replace(/-/g, '_')}(${intel.symbol})`,
+            step: `${model.replace(/[^a-z0-9]+/gi, '_')}(${intel.symbol})`,
             result: `${verdict} ${recSol} SOL (${conv}/100)`,
           },
         ],
